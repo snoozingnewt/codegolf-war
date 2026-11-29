@@ -158,26 +158,37 @@ def main():
             lang_rows.append({"lang": lang_name.get(lang, lang), "date": w.isoformat(), "ai_held_pct": a,
                               "tied_pct": ti, "human_held_pct": max(0, 100 - a - ti), "holes_solved": t})
 
-    # Most recent record changes: a new shortest solution, a tie of the record, or a first solve.
+    # Most recent changes to who holds each record. A cell's holder is "AI", "Human" or "Tied"
+    # (both sides share the shortest solution). Listed:
+    #   - a first solve (Unsolved -> side),
+    #   - a new, shorter record (whoever held it -> the new golfer's side),
+    #   - a tie only when it changes the holder (Human -> Tied or AI -> Tied).
+    # A tie of a record both sides already share (Tied -> Tied), or one more golfer
+    # tying a record their own side already holds, is not a change and is left out.
     side = lambda login: "AI" if login in ai else "Human"
+    holder_of = lambda sides: "Tied" if len(sides) == 2 else next(iter(sides))
     recent = []
     cutoff = (today - dt.timedelta(days=RECENT_DAYS)).isoformat()
     for (hole, lang), subs in events.items():
         subs.sort()
-        best, holder = None, None
+        best, sides, first = None, set(), None
         for ts, b, login in subs:
+            s = side(login)
             if best is None or b < best:
                 kind = "First solve" if best is None else "New record"
-                prev, prev_holder = best, holder
-                best, holder = b, login
-            elif b == best:
-                kind, prev, prev_holder = "Tied record", best, holder
+                before, prev = ("Unsolved" if best is None else holder_of(sides)), best
+                prev_holder = first
+                best, sides, first = b, {s}, login
+            elif b == best and s not in sides:
+                kind, before, prev, prev_holder = "Tied record", holder_of(sides), best, first
+                sides = sides | {s}
             else:
                 continue
             if ts[:10] >= cutoff:
                 name, cat = hole_info[hole]
                 recent.append({"when": ts + "Z", "hole": name, "lang": lang_name.get(lang, lang), "golfer": login,
-                               "side": side(login), "kind": kind, "bytes": b,
+                               "side": s, "kind": kind, "bytes": b,
+                               "from": before, "to": holder_of(sides),
                                "prev_bytes": prev, "prev_holder": prev_holder,
                                "prev_side": side(prev_holder) if prev_holder else None,
                                "change": None if prev is None else b - prev})
