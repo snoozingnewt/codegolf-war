@@ -6,8 +6,14 @@ const DATASETS = {
   cells: "Today's leader in every hole × language (bytes).",
   hole_month: "Per hole, % of contested languages led by AI / humans / tied, every 4 weeks.",
   lang_month: "Per language, % of solved holes held by AI alone / tied / humans, every 4 weeks.",
+  recent: "Most recent record changes (new records, ties, first solves) from the last 14 days.",
   meta: "When the data was last rebuilt.",
 };
+
+// Chars-scoring copies of each dataset: same name with "_chars" on the end.
+for (const k of Object.keys(DATASETS)) {
+  if (k !== "meta") DATASETS[k + "_chars"] = DATASETS[k] + " (chars scoring)";
+}
 
 const TOOLS = [
   {

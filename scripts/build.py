@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Pull code.golf's full solutions feed and build the Humans-vs-AI datasets.
 
-Writes JSON files ({"rows": [...]}) into the output folder (default: out/):
+Writes JSON files ({"rows": [...]}) into the output folder (default: out/), once for
+bytes scoring and once for chars scoring (the chars copies end in "_chars"):
   weekly.json      week, ai_leads, human_leads, tied, ai_only, human_only
   cells.json       hole, category, lang, status          (today)
   hole_month.json  hole, category, date, ai_lead_pct, human_lead_pct, tied_pct
   lang_month.json  lang, date, ai_held_pct, tied_pct, human_held_pct, holes_solved
-  recent.json      latest record changes: when, hole, lang, golfer, side, kind, bytes, prev_*
-  meta.json        updated_at, solutions, ai_accounts
+  recent.json      latest changes of record holder: when, hole, lang, golfer, side, kind,
+                   score, from, to, prev_score, prev_holder, prev_side, change
+  meta.json        updated_at, solutions, ai_accounts   (shared by both scorings)
 
 Only the Python standard library is used.
 """
@@ -24,6 +26,7 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "out")
 START = dt.date(2025, 1, 6)  # first week shown
 RECENT_DAYS = 14             # how far back "recent changes" looks
 RECENT_MAX = 300             # most rows kept in recent.json
+SCORINGS = ("bytes", "chars")
 UA = {"User-Agent": "codegolf-war-dashboard (github actions)"}
 
 
@@ -43,7 +46,7 @@ def stream_feed():
 
 
 class Side:
-    """Running-best (fewest bytes) over time for one side of one cell."""
+    """Running-best (lowest score) over time for one side of one cell."""
 
     def __init__(self):
         self.subs = []
@@ -77,32 +80,8 @@ def status(a, h):
     return 0
 
 
-def main():
-    with open(os.path.join(HERE, "..", "ai_accounts.txt")) as f:
-        ai = {l.strip() for l in f if l.strip() and not l.startswith("#")}
-
-    holes = [h for h in get_json("/api/holes") if not h.get("experiment")]
-    hole_info = {h["id"]: (h["name"], h["category"]) for h in holes}
-    lang_name = {l["id"]: l["name"] for l in get_json("/api/langs")}
-
-    cells, events, n = {}, {}, 0
-    for e in stream_feed():
-        n += 1
-        if e.get("scoring") != "bytes" or e["hole"] not in hole_info:
-            continue
-        key = (e["hole"], e["lang"])
-        c = cells.get(key)
-        if c is None:
-            c = cells[key] = (Side(), Side())
-        day = dt.date.fromisoformat(e["submitted"][:10]).toordinal()
-        (c[0] if e["login"] in ai else c[1]).subs.append((day, e["bytes"]))
-        events.setdefault(key, []).append((e["submitted"][:19], e["bytes"], e["login"]))
-    for a, h in cells.values():
-        a.finish()
-        h.finish()
-    print(f"read {n:,} solutions, {len(cells):,} hole/lang cells", file=sys.stderr)
-
-    today = dt.date.today()
+def analyze(cells, events, holes, hole_info, lang_name, ai, today):
+    """Build every dataset for one scoring from its cells and submission events."""
     weeks = []
     d = START
     while d <= today:
@@ -159,9 +138,9 @@ def main():
                               "tied_pct": ti, "human_held_pct": max(0, 100 - a - ti), "holes_solved": t})
 
     # Most recent changes to who holds each record. A cell's holder is "AI", "Human" or "Tied"
-    # (both sides share the shortest solution). Listed:
+    # (both sides share the best score). Listed:
     #   - a first solve (Unsolved -> side),
-    #   - a new, shorter record (whoever held it -> the new golfer's side),
+    #   - a new, lower record (whoever held it -> the new golfer's side),
     #   - a tie only when it changes the holder (Human -> Tied or AI -> Tied).
     # A tie of a record both sides already share (Tied -> Tied), or one more golfer
     # tying a record their own side already holds, is not a change and is left out.
@@ -187,29 +166,61 @@ def main():
             if ts[:10] >= cutoff:
                 name, cat = hole_info[hole]
                 recent.append({"when": ts + "Z", "hole": name, "lang": lang_name.get(lang, lang), "golfer": login,
-                               "side": s, "kind": kind, "bytes": b,
+                               "side": s, "kind": kind, "score": b, "bytes": b,
                                "from": before, "to": holder_of(sides),
-                               "prev_bytes": prev, "prev_holder": prev_holder,
+                               "prev_score": prev, "prev_bytes": prev, "prev_holder": prev_holder,
                                "prev_side": side(prev_holder) if prev_holder else None,
                                "change": None if prev is None else b - prev})
     recent.sort(key=lambda r: r["when"], reverse=True)
     recent = recent[:RECENT_MAX]
 
+    return {"weekly": weekly_rows, "cells": cells_rows, "hole_month": hole_rows,
+            "lang_month": lang_rows, "recent": recent}
+
+
+def main():
+    with open(os.path.join(HERE, "..", "ai_accounts.txt")) as f:
+        ai = {l.strip() for l in f if l.strip() and not l.startswith("#")}
+
+    holes = [h for h in get_json("/api/holes") if not h.get("experiment")]
+    hole_info = {h["id"]: (h["name"], h["category"]) for h in holes}
+    lang_name = {l["id"]: l["name"] for l in get_json("/api/langs")}
+
+    cells = {sc: {} for sc in SCORINGS}
+    events = {sc: {} for sc in SCORINGS}
+    n = 0
+    for e in stream_feed():
+        n += 1
+        sc = e.get("scoring")
+        if sc not in cells or e["hole"] not in hole_info or e.get(sc) is None:
+            continue
+        key = (e["hole"], e["lang"])
+        c = cells[sc].get(key)
+        if c is None:
+            c = cells[sc][key] = (Side(), Side())
+        day = dt.date.fromisoformat(e["submitted"][:10]).toordinal()
+        score = e[sc]
+        (c[0] if e["login"] in ai else c[1]).subs.append((day, score))
+        events[sc].setdefault(key, []).append((e["submitted"][:19], score, e["login"]))
+    for sc in SCORINGS:
+        for a, h in cells[sc].values():
+            a.finish()
+            h.finish()
+    print(f"read {n:,} solutions, " + ", ".join(f"{len(cells[sc]):,} {sc} cells" for sc in SCORINGS), file=sys.stderr)
+
+    today = dt.date.today()
     os.makedirs(OUT, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
-    out = {
-        "weekly": weekly_rows,
-        "cells": cells_rows,
-        "hole_month": hole_rows,
-        "lang_month": lang_rows,
-        "recent": recent,
-        "meta": [{"updated_at": now, "solutions": n, "ai_accounts": len(ai)}],
-    }
-    for name, rows in out.items():
-        with open(os.path.join(OUT, name + ".json"), "w") as f:
-            json.dump({"rows": rows}, f, ensure_ascii=False, separators=(",", ":"))
-    last = weekly_rows[-1]
-    print(f"done: AI leads {last['ai_leads']}, humans {last['human_leads']}, tied {last['tied']}", file=sys.stderr)
+    for sc in SCORINGS:
+        out = analyze(cells[sc], events[sc], holes, hole_info, lang_name, ai, today)
+        suffix = "" if sc == "bytes" else "_" + sc
+        for name, rows in out.items():
+            with open(os.path.join(OUT, name + suffix + ".json"), "w") as f:
+                json.dump({"rows": rows}, f, ensure_ascii=False, separators=(",", ":"))
+        last = out["weekly"][-1]
+        print(f"{sc}: AI leads {last['ai_leads']}, humans {last['human_leads']}, tied {last['tied']}", file=sys.stderr)
+    with open(os.path.join(OUT, "meta.json"), "w") as f:
+        json.dump({"rows": [{"updated_at": now, "solutions": n, "ai_accounts": len(ai)}]}, f)
 
 
 if __name__ == "__main__":
