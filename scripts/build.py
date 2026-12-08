@@ -46,10 +46,15 @@ def stream_feed():
 
 
 class Side:
-    """Running-best (lowest score) over time for one side of one cell."""
+    """Running-best (lowest score) over time for one side of one cell.
 
-    def __init__(self):
+    `until` (a date ordinal) is set for archived solves of a deleted account: they
+    count in the history up to that day and are gone from then on.
+    """
+
+    def __init__(self, until=None):
         self.subs = []
+        self.until = until
 
     def finish(self):
         self.subs.sort()
@@ -65,6 +70,8 @@ class Side:
                     self.best.append(m)
 
     def at(self, day):
+        if self.until is not None and day >= self.until:
+            return None
         i = bisect.bisect_right(self.days, day) - 1
         return self.best[i] if i >= 0 else None
 
@@ -78,6 +85,11 @@ def status(a, h):
     if h is not None:
         return 5
     return 0
+
+
+def best_at(sides, day):
+    vals = [v for v in (s.at(day) for s in sides) if v is not None]
+    return min(vals) if vals else None
 
 
 def analyze(cells, events, holes, hole_info, lang_name, ai, today):
@@ -97,16 +109,16 @@ def analyze(cells, events, holes, hole_info, lang_name, ai, today):
     cells_rows = []
     for (hole, lang), (A, H) in cells.items():
         for i, w in enumerate(weeks):
-            s = status(A.at(w.toordinal()), H.at(w.toordinal()))
+            s = status(best_at(A, w.toordinal()), best_at(H, w.toordinal()))
             if s:
                 weekly[i][s - 1] += 1
         for i, w in enumerate(months):
-            s = status(A.at(w.toordinal()), H.at(w.toordinal()))
+            s = status(best_at(A, w.toordinal()), best_at(H, w.toordinal()))
             if 1 <= s <= 3:
                 hole_m.setdefault((hole, i), [0, 0, 0])[s - 1] += 1
             if s:
                 lang_m.setdefault((lang, i), [0] * 5)[s - 1] += 1
-        s = status(A.at(10**9), H.at(10**9))
+        s = status(best_at(A, 10**9), best_at(H, 10**9))
         if s:
             name, cat = hole_info[hole]
             cells_rows.append({"hole": name, "category": cat, "lang": lang_name.get(lang, lang),
@@ -189,23 +201,52 @@ def main():
     cells = {sc: {} for sc in SCORINGS}
     events = {sc: {} for sc in SCORINGS}
     n = 0
+    seen = set()
     for e in stream_feed():
         n += 1
         sc = e.get("scoring")
         if sc not in cells or e["hole"] not in hole_info or e.get(sc) is None:
             continue
         key = (e["hole"], e["lang"])
+        seen.add(e["login"])
         c = cells[sc].get(key)
         if c is None:
-            c = cells[sc][key] = (Side(), Side())
+            c = cells[sc][key] = ([Side()], [Side()])
         day = dt.date.fromisoformat(e["submitted"][:10]).toordinal()
         score = e[sc]
-        (c[0] if e["login"] in ai else c[1]).subs.append((day, score))
+        (c[0] if e["login"] in ai else c[1])[0].subs.append((day, score))
         events[sc].setdefault(key, []).append((e["submitted"][:19], score, e["login"]))
+
+    # Deleted accounts: their solves are gone from code.golf's feed, so add them back from
+    # archive/deleted_accounts.json. They count in the history up to the day the account was
+    # removed, and not in anything "current" (today's grid, tiles and latest week).
+    archive_path = os.path.join(HERE, "..", "archive", "deleted_accounts.json")
+    archived = json.load(open(archive_path)) if os.path.exists(archive_path) else {}
+    for login, info in archived.items():
+        if login in seen:
+            print(f"archive: {login} is still in the feed, archive not used", file=sys.stderr)
+            continue
+        until = dt.date.fromisoformat(info["removed"]).toordinal()
+        n_used = 0
+        for e in info["solutions"]:
+            sc = e["scoring"]
+            if sc not in cells or e["hole"] not in hole_info or e.get(sc) is None:
+                continue
+            key = (e["hole"], e["lang"])
+            c = cells[sc].get(key)
+            if c is None:
+                c = cells[sc][key] = ([Side()], [Side()])
+            arch = Side(until)
+            arch.subs.append((dt.date.fromisoformat(e["submitted"][:10]).toordinal(), e[sc]))
+            (c[0] if login in ai else c[1]).append(arch)
+            events[sc].setdefault(key, []).append((e["submitted"][:19], e[sc], login))
+            n_used += 1
+        print(f"archive: added {n_used} solves of deleted account {login} (removed {info['removed']})", file=sys.stderr)
+
     for sc in SCORINGS:
         for a, h in cells[sc].values():
-            a.finish()
-            h.finish()
+            for side_obj in a + h:
+                side_obj.finish()
     print(f"read {n:,} solutions, " + ", ".join(f"{len(cells[sc]):,} {sc} cells" for sc in SCORINGS), file=sys.stderr)
 
     today = dt.date.today()
