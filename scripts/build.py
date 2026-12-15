@@ -263,7 +263,14 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     for sc in SCORINGS:
-        out = analyze(cells[sc], events[sc], holes, hole_info, lang_name, ai, today, ranked)
+        # A language with no solutions at all under a scoring doesn't use it (e.g. Assembly has no
+        # chars scoring), so it is left out of that scoring's totals.
+        scored = {lang for (_, lang) in cells[sc]}
+        ranked_sc = ranked & scored
+        if ranked_sc != ranked:
+            print(f"{sc}: left out (no {sc} scoring): "
+                  + ", ".join(sorted(lang_name[l] for l in ranked - ranked_sc)), file=sys.stderr)
+        out = analyze(cells[sc], events[sc], holes, hole_info, lang_name, ai, today, ranked_sc)
         suffix = "" if sc == "bytes" else "_" + sc
         for name, rows in out.items():
             with open(os.path.join(OUT, name + suffix + ".json"), "w") as f:
