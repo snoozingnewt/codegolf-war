@@ -92,7 +92,7 @@ def best_at(sides, day):
     return min(vals) if vals else None
 
 
-def analyze(cells, events, holes, hole_info, lang_name, ai, today):
+def analyze(cells, events, holes, hole_info, lang_name, ai, today, ranked):
     """Build every dataset for one scoring from its cells and submission events."""
     weeks = []
     d = START
@@ -108,10 +108,11 @@ def analyze(cells, events, holes, hole_info, lang_name, ai, today):
     lang_m = {}  # (lang, i) -> [s1..s5]
     cells_rows = []
     for (hole, lang), (A, H) in cells.items():
-        for i, w in enumerate(weeks):
-            s = status(best_at(A, w.toordinal()), best_at(H, w.toordinal()))
-            if s:
-                weekly[i][s - 1] += 1
+        if lang in ranked:
+            for i, w in enumerate(weeks):
+                s = status(best_at(A, w.toordinal()), best_at(H, w.toordinal()))
+                if s:
+                    weekly[i][s - 1] += 1
         for i, w in enumerate(months):
             s = status(best_at(A, w.toordinal()), best_at(H, w.toordinal()))
             if 1 <= s <= 3:
@@ -124,8 +125,11 @@ def analyze(cells, events, holes, hole_info, lang_name, ai, today):
             cells_rows.append({"hole": name, "category": cat, "lang": lang_name.get(lang, lang),
                                "status": ["", "AI leads", "Humans lead", "Tied", "AI only", "Humans only"][s]})
 
+    total_ranked = len(holes) * len(ranked)
     weekly_rows = [{"week": w.isoformat(), "ai_leads": c[0], "human_leads": c[1], "tied": c[2],
-                    "ai_only": c[3], "human_only": c[4]} for w, c in zip(weeks, weekly)]
+                    "ai_only": c[3], "human_only": c[4],
+                    "unsolved": total_ranked - sum(c), "ranked_cells": total_ranked}
+                   for w, c in zip(weeks, weekly)]
 
     hole_rows = []
     for h in holes:
@@ -196,7 +200,13 @@ def main():
 
     holes = [h for h in get_json("/api/holes") if not h.get("experiment")]
     hole_info = {h["id"]: (h["name"], h["category"]) for h in holes}
-    lang_name = {l["id"]: l["name"] for l in get_json("/api/langs")}
+    langs = get_json("/api/langs")
+    lang_name = {l["id"]: l["name"] for l in langs}
+    # Ranked languages (not experimental on code.golf). The weekly totals behind the tiles and the
+    # trend chart count only these; the hole and language grids keep every language.
+    ranked = {l["id"] for l in langs if not l.get("experiment")}
+    print(f"{len(holes)} holes, {len(ranked)} ranked languages; unranked: "
+          + ", ".join(sorted(lang_name[i] for i in lang_name if i not in ranked)), file=sys.stderr)
 
     cells = {sc: {} for sc in SCORINGS}
     events = {sc: {} for sc in SCORINGS}
@@ -253,13 +263,15 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     for sc in SCORINGS:
-        out = analyze(cells[sc], events[sc], holes, hole_info, lang_name, ai, today)
+        out = analyze(cells[sc], events[sc], holes, hole_info, lang_name, ai, today, ranked)
         suffix = "" if sc == "bytes" else "_" + sc
         for name, rows in out.items():
             with open(os.path.join(OUT, name + suffix + ".json"), "w") as f:
                 json.dump({"rows": rows}, f, ensure_ascii=False, separators=(",", ":"))
         last = out["weekly"][-1]
-        print(f"{sc}: AI leads {last['ai_leads']}, humans {last['human_leads']}, tied {last['tied']}", file=sys.stderr)
+        print(f"{sc} (ranked): AI leads {last['ai_leads']}+{last['ai_only']} only, humans {last['human_leads']}"
+              f"+{last['human_only']} only, tied {last['tied']}, unsolved {last['unsolved']} of {last['ranked_cells']}",
+              file=sys.stderr)
     with open(os.path.join(OUT, "meta.json"), "w") as f:
         json.dump({"rows": [{"updated_at": now, "solutions": n, "ai_accounts": len(ai)}]}, f)
 
